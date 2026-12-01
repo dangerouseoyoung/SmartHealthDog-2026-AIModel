@@ -65,8 +65,13 @@ AI 기반 반려동물 건강 분석 워커입니다.
 코드: [respiratory_analysis.py](respiratory_analysis.py) (태스크), [respiratory_pipeline.py](respiratory_pipeline.py) (파이프라인), [respiration/src/](respiration/src/)
 
 - 영상 URL(https만 허용)을 임시 디렉터리에 스트리밍 다운로드 (최대 `RESPIRATION_MAX_VIDEO_SIZE_MB`)
-- 단계별 subprocess 실행: YOLO 세그멘테이션(`respiration/weights/yolo11s-seg.pt`) → Optical Flow → 신호 처리 → 호흡수 분석
-- 각 단계 제한 시간 `RESPIRATION_STAGE_TIMEOUT`, 단계 로그는 작업 디렉터리에 저장
+- 분석 모듈 [fast_respiration.py](respiration/src/fast_respiration.py)를 subprocess 하나로 실행
+  - YOLO 세그멘테이션(`respiration/weights/yolo11s-seg.pt`)으로 개·고양이 영역 검출
+  - 약 10fps로 줄여 Optical Flow 계산 (배경 움직임 보정)
+  - 20초 창(5초 간격)마다 호흡수를 추정하고, 2개 이상의 창이 합의할 때만 결과 보고
+- 측정 범위는 12~75 BPM이며, 약 25초 미만 영상은 창이 부족해 `MEASUREMENT_FAILED`가 된다
+- 제한 시간 `RESPIRATION_STAGE_TIMEOUT`, 로그는 작업 디렉터리에 저장
+- `respiration/experiments/run_all_videos.py`의 4단계 파이프라인은 실험용(고양이 전용)이며 워커는 사용하지 않는다
 - 결과 콜백: `AI_MODEL_SERVICE_RESPIRATION_UPDATE_ENDPOINT` → `{"respiratoryRate": 25}`
 - 이후 `AI_MODEL_SERVICE_RESPIRATION_STATUS_UPDATE_ENDPOINT`로 `COMPLETED` 전송
 
@@ -87,6 +92,7 @@ AI 기반 반려동물 건강 분석 워커입니다.
   ```
 - 실패도 같은 엔드포인트로 `{"success": false, "fields": null, "error": "<코드>"}` 전송.
   상태 전환(COMPLETED/FAILED/재시도)은 백엔드가 `confidence`(최소 0.70)와 `error` 코드로 판단
+- 초대형 이미지(파일 크기 또는 픽셀 수 초과)는 재시도 대상이 아닌 `IMAGE_TOO_LARGE`로 전송
 - `rawText`는 민감정보이므로 로그·Celery 결과 백엔드에 남기지 않음
 
 ---
@@ -107,7 +113,7 @@ SmartHealthDog-2026-AIModel/
 │
 ├── respiratory_analysis.py                # 호흡수 태스크
 ├── respiratory_pipeline.py                # 호흡수 파이프라인 실행기
-├── respiration/                           # 세그멘테이션·Optical Flow·신호 처리 코드
+├── respiration/                           # 호흡 분석 코드 (운영: src/fast_respiration.py)
 │   └── weights/                           # YOLO 가중치 (Git 미포함)
 │
 ├── ocr/                                   # 진단서 OCR 태스크/Vision/파서
@@ -134,9 +140,18 @@ source venv/bin/activate       # Linux (치타)
 
 ### 3.2 패키지 설치
 
+Python 3.11~3.13이 필요합니다 (3.12 권장, 3.10은 `scipy`·`fastcore` 때문에 설치 불가).
+
 ```bash
 pip install -r requirements.txt
+pip check
 ```
+
+- 직접 사용하는 패키지는 모두 버전을 고정했습니다. 안구 모델(`.pkl`)은 `fastai`/`fastcore`/`fasttransform`/`plum-dispatch` 버전에
+  민감하므로, 올릴 때는 모든 모델의 로드와 추론을 다시 확인하세요.
+- `numpy`는 2.3 미만(`opencv-python 4.12`), `redis`는 5.2.1 이하(`kombu 5.5`)를 유지해야 합니다.
+- Linux에서 `import cv2`가 `libGL` 오류로 실패하면 `apt install -y libgl1 libglib2.0-0`을 실행하세요.
+- Windows에서는 위 명령으로 CPU 버전 torch가 설치됩니다.
 
 ---
 
@@ -216,6 +231,9 @@ celery -A celery_app --config smart_health_dog_respiration_config worker -Q resp
 celery -A celery_app --config smart_health_dog_ocr_config worker -Q ocr -c 1 -l info
 ```
 
+> 안구/소변 워커는 모델을 GPU에 올리므로 설정에서 `worker_pool = "solo"`를 사용합니다.
+> prefork로 바꾸면 `Cannot re-initialize CUDA in forked subprocess`로 안구 추론이 모두 실패합니다.
+
 > 운영 Redis에 연결하면 대기 중인 작업을 바로 처리합니다. 처음에는 개발 Redis에서 확인하고,
 > 특히 `ocr` 큐는 Google Vision 호출(과금)이 일어나므로 대기 작업 수를 먼저 확인하세요.
 
@@ -225,7 +243,13 @@ celery -A celery_app --config smart_health_dog_ocr_config worker -Q ocr -c 1 -l 
 
 ```bash
 # OCR 오프라인 테스트 (Google/Redis/HTTP 호출 없음)
-python -m pytest -q test/test_ocr_contract.py test/test_ocr_real_layout_offline.py test/test_google_vision_unit.py
+python -m pytest -q \
+  test/test_google_vision_unit.py \
+  test/test_ocr_contract.py \
+  test/test_ocr_real_layout_offline.py \
+  test/test_ocr_footer_split_date.py \
+  test/test_ocr_image1_blurry.py \
+  test/test_ocr_parser_regression.py
 
 # 기존 테스트
 python test.py

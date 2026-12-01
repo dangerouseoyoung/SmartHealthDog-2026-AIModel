@@ -24,6 +24,7 @@ FIELD_ALIASES = {
 
     "registration_number": [
         "동물등록번호",
+        "동물동록번호",  # OCR 오인식/양식 오타: 등록→동록
         "등록번호"
     ],
 

@@ -1,11 +1,32 @@
 import re
 from datetime import date
 from difflib import SequenceMatcher
+from statistics import median
 
 from ocr.health_check_fields import (
     FIELD_ALIASES,
     MULTILINE_FIELDS,
     DATE_FIELDS
+)
+
+
+# 파서의 픽셀 기준값이 전제하는 글자 높이
+REFERENCE_LINE_HEIGHT = 18
+MAX_LINE_HEIGHT = 24
+
+ANIMAL_FIELDS = (
+    "species", "breed", "animal_name", "registration_number",
+    "gender", "age", "coat_color", "features",
+)
+
+# 진단서 하단의 발급자 정보 (항목 값이 아님)
+FOOTER_INFO_PATTERN = re.compile(
+    r"동\s*물\s*병\s*원\s*(?:명\s*칭|주\s*소|전\s*화|[:：])|병\s*원\s*명"
+    r"|면\s*허\s*번\s*호|수\s*의\s*사\s*(?:성\s*명|[:：])|위\s*와\s*같이\s*증\s*명"
+    r"|(?:전\s*화|주\s*소)\s*(?:번\s*호)?\s*[:：]"
+)
+DATE_ONLY_PATTERN = re.compile(
+    r"\s*20\d{2}\s*[년./\-]\s*\d{1,2}\s*[월./\-]\s*\d{1,2}\s*[일.]?\s*"
 )
 
 
@@ -233,7 +254,7 @@ class HealthCheckParser:
     ):
 
         # alias 내부의 공백 차이 허용
-        compact_alias = r"\s*".join(re.escape(part) for part in alias.split())
+        compact_alias = r"\s*".join(re.escape(char) for char in alias if not char.isspace())
 
         match = re.search(
             compact_alias,
@@ -804,7 +825,25 @@ class HealthCheckParser:
             label["field"]
         )
 
-        values = []
+        values = [
+            b["text"] for b in self._lines_above_label(label, blocks)
+            if not (
+                field == "disease_name"
+                and (
+                    self.is_disease_meta_label(b["text"])
+                    or self.normalize_date(b["text"])
+                )
+            )
+        ]
+
+        # 가운데 정렬된 다른 라벨에 속한 줄은 이 항목의 값이 아니다.
+        claimed = {
+            id(b)
+            for other in labels
+            if other is not label and other["field"] in MULTILINE_FIELDS
+            for b in self._lines_above_label(other, blocks)
+        }
+        blocks = [b for b in blocks if id(b) not in claimed]
 
         # -----------------------------------------------------
         # 1. 같은 OCR 블록
@@ -849,6 +888,13 @@ class HealthCheckParser:
                 blocks
             )
         )
+
+        # 두 줄짜리 칸은 두 줄 모두 라벨과 같은 행이므로 위에서부터 읽는다.
+        if right and all(
+            abs(b["x1"] - right[0]["x1"]) <= self._line_height(blocks)
+            for b in right
+        ):
+            right = sorted(right, key=lambda b: b["center_y"])
 
         for candidate in right:
 
@@ -935,6 +981,17 @@ class HealthCheckParser:
                     text
                 )
 
+        # 라벨과 같은 블록 또는 오른쪽 칸에서 시작한 값의 다음 줄들
+        base = block if inline else (right[0] if right else None)
+        if base is not None:
+            for text in self._continuation_lines(base, blocks, in_cell=not inline):
+                if field == "disease_name" and (
+                    self.is_disease_meta_label(text) or self.normalize_date(text)
+                ):
+                    continue
+                if text not in values:
+                    values.append(text)
+
         if not values:
             return None
 
@@ -1012,6 +1069,174 @@ class HealthCheckParser:
         )
 
     # =========================================================
+    # 이어지는 줄 / 좌표 크기 정규화
+    # =========================================================
+
+    def _line_height(self, blocks):
+        """한 줄 글자 높이. 여러 줄 문단의 영향을 줄이려 짧은 블록을 우선한다."""
+        heights = [
+            self.height(b) for b in blocks
+            if len(self.normalize(b["text"])) <= 12
+        ] or [self.height(b) for b in blocks]
+        return median(heights) if heights else REFERENCE_LINE_HEIGHT
+
+    def _normalize_scale(self, blocks):
+        """고해상도 좌표를 기준 글자 높이에 맞춰 축소한 사본을 만든다.
+
+        파서의 픽셀 기준값은 글자 높이 14~20px 문서를 기준으로 정해져 있다.
+        """
+        line_height = self._line_height(blocks)
+        if line_height <= MAX_LINE_HEIGHT:
+            return blocks
+        scale = REFERENCE_LINE_HEIGHT / line_height
+        keys = ("x1", "y1", "x2", "y2", "center_x", "center_y")
+        return [{**b, **{key: b[key] * scale for key in keys}} for b in blocks]
+
+    def _is_prose_line(self, block, blocks):
+        """'치료 후 재진'처럼 라벨 단어로 시작하지만 라벨이 아닌 문장인지 확인.
+
+        같은 항목의 명시적 라벨이 위에 이미 있을 때만 문장으로 본다.
+        """
+        text = block["text"]
+        field, alias = self.detect_label(text)
+        if (
+            self._strong_label_markers(text)
+            or self.normalize(text) == self.normalize(alias)
+        ):
+            return False
+        for other in blocks:
+            if other["center_y"] >= block["center_y"]:
+                continue
+            other_field, other_alias = self.detect_label(other["text"])
+            if (
+                other_field == field
+                and (
+                    self.normalize(other["text"]) == self.normalize(other_alias)
+                    # '치료 내용'처럼 본문에 우연히 나오기 어려운 긴 라벨
+                    or len(self.normalize(other_alias)) >= 4
+                )
+            ) or any(m[2] == field for m in self._strong_label_markers(other["text"])):
+                return True
+        return False
+
+    def _lines_above_label(self, label, blocks):
+        """세로 가운데 정렬된 라벨보다 위에 있는 같은 칸의 값 블록들.
+
+        아래쪽 줄 수만큼만 인정하고, 위 칸과의 간격이 줄 간격보다 확실히
+        넓지 않으면 위 칸의 값일 수 있으므로 가져오지 않는다.
+        """
+        block = label["block"]
+        if self.extract_inline_value(block["text"], label["alias"]):
+            return []
+        right = self.values_on_right(block, blocks)
+        if not right:
+            return []
+        base = right[0]
+        line_height = self._line_height(blocks)
+        column = sorted(
+            (
+                b for b in blocks
+                if abs(b["x1"] - base["x1"]) <= line_height and not self.is_label(b)
+            ),
+            key=lambda b: b["center_y"],
+        )
+        index = next(i for i, b in enumerate(column) if b is base)
+
+        below_count = 0
+        bottom = base["y2"]
+        for b in column[index + 1:]:
+            if b["y1"] - bottom > line_height:
+                break
+            below_count += 1
+            bottom = b["y2"]
+
+        above = []
+        current = base
+        for b in reversed(column[:index]):
+            gap = current["y1"] - b["y2"]
+            has_left_cell = any(
+                x["x2"] <= base["x1"] and self.same_row(x, b)
+                for x in blocks if x is not block
+            )
+            if gap > line_height or has_left_cell:
+                # 위 칸과 구분되는 간격이 없으면 어느 칸의 줄인지 알 수 없다.
+                if above and gap <= max(current_gap, line_height * 0.3) * 1.5:
+                    return []
+                break
+            current_gap = gap
+            above.append(b)
+            current = b
+        if len(above) > below_count:
+            return []
+        if above and self._footer_pattern().search(above[-1]["text"]):
+            return []
+        return above[::-1]
+
+    def _continuation_lines(self, base, blocks, in_cell=False):
+        """base 문단에 세로로 바로 이어지는 줄들의 텍스트.
+
+        다른 라벨, 법률 문구, 병원 정보, 날짜만 있는 줄, 다른 표 행을
+        만나거나 줄 간격이 벌어지면 멈춘다.
+        """
+        line_height = self._line_height(blocks)
+        rows = []
+        for block in sorted(blocks, key=lambda b: (b["center_y"], b["x1"])):
+            if block is base or block["center_y"] <= base["center_y"]:
+                continue
+            if self.same_row(base, block) and block["x1"] >= base["x2"]:
+                continue
+            if rows and self.same_row(rows[-1][0], block):
+                rows[-1].append(block)
+            else:
+                rows.append([block])
+
+        lines = []
+        bottom = base["y2"]
+        for row in rows:
+            row.sort(key=lambda b: b["x1"])
+            first = next(
+                (
+                    b for b in row
+                    if base["x1"] - line_height <= b["x1"] < base["x2"]
+                ),
+                None,
+            )
+            # 오른쪽 칸의 값이면 왼쪽에 다른 칸이 있는 행은 다음 표 행이다.
+            if in_cell and any(b["x2"] <= base["x1"] for b in row):
+                break
+            if first is None:
+                continue
+            if first["y1"] - bottom > line_height * 1.5:
+                break
+
+            # 가까운 조각은 같은 줄, 멀리 떨어진 조각은 다른 표 칸이다.
+            parts = [first]
+            other_cell = False
+            for b in row[row.index(first) + 1:]:
+                if b["x1"] - parts[-1]["x2"] <= line_height * 2:
+                    parts.append(b)
+                elif b["x1"] < base["x2"]:
+                    other_cell = True
+            if other_cell:
+                break
+
+            text = " ".join(b["text"] for b in parts)
+            if (
+                self._footer_pattern().search(text)
+                or self._strong_label_markers(text)
+                or FOOTER_INFO_PATTERN.search(text)
+                or DATE_ONLY_PATTERN.fullmatch(text)
+                or any(
+                    self.is_label(b) and not self._is_prose_line(b, blocks)
+                    for b in parts
+                )
+            ):
+                break
+            lines.append(text)
+            bottom = max(b["y2"] for b in parts)
+        return lines
+
+    # =========================================================
     # 날짜 정규화
     # =========================================================
 
@@ -1071,6 +1296,19 @@ class HealthCheckParser:
             except ValueError:
                 return None
 
+        # 흐린 인쇄물에서 Google Vision이 연도 뒤의 점을 놓치는 경우:
+        # "2020 10.28" -> 2020-10-28. 실제 일자가 타당할 때만 복원.
+        match = re.search(
+            r"(?<!\d)(20\d{2})\s+(\d{1,2})\s*[./\-]\s*(\d{1,2})(?!\d)",
+            text,
+        )
+        if match:
+            year, month, day = map(int, match.groups())
+            try:
+                return date(year, month, day).isoformat()
+            except ValueError:
+                return None
+
         # Google Vision이 구분자 없이 읽는 YYYYMMDD (예: 20201028)
         match = re.search(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)", text)
         if match:
@@ -1086,6 +1324,58 @@ class HealthCheckParser:
     # 날짜 필드
     # =========================================================
 
+    def _before_footer(self, candidates):
+        """법률 고지 문구가 나오기 전까지의 블록."""
+        result = []
+        for block in candidates:
+            if self._footer_pattern().search(block["text"]):
+                break
+            result.append(block)
+        return result
+
+    def _hospitalization_dates(self, label, blocks, labels):
+        """입원·퇴원일에 명시된 날짜만 반환한다.
+
+        '해당 없음'처럼 값이 적혀 있으면 다른 줄의 날짜(작성일 등)를
+        가져오지 않는다.
+        """
+        block = label["block"]
+        own = re.sub(
+            r"^\s*입\s*(?:원\s*(?:[·ㆍ./\-]|및)?\s*)?퇴\s*원\s*일(?:\s*자)?\s*[:：]?",
+            "",
+            block["text"],
+        )
+        # 같은 문단 뒤쪽의 다른 항목과 법률 고지는 이 항목의 값이 아니다.
+        ends = [m[0] for m in self._strong_label_markers(own)]
+        legal = self._footer_pattern().search(own)
+        if legal:
+            ends.append(legal.start())
+        own = own[:min(ends)] if ends else own
+        right = self._before_footer(self.values_on_right(block, blocks))
+
+        text = " ".join([own, *(b["text"] for b in right)])
+        if not text.strip(" :：/|,.-"):
+            # 값이 비어 있으면 라벨 바로 아래 줄까지만 확인한다.
+            line_height = self._line_height(blocks)
+            bottom = block["y2"]
+            lines = []
+            for b in self._before_footer(self.values_below(label, blocks, labels)):
+                if b["y1"] - bottom > line_height:
+                    break
+                lines.append(b["text"])
+                bottom = max(bottom, b["y2"])
+            text = " ".join(lines)
+
+        dates = []
+        for token in re.findall(
+            r"20\d{2}\s*(?:년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|[./-]\s*\d{1,2}\s*[./-]\s*\d{1,2})",
+            text,
+        ):
+            normalized = self.normalize_date(token)
+            if normalized and normalized not in dates:
+                dates.append(normalized)
+        return " ~ ".join(dates[:2]) or None
+
     def extract_date(
         self,
         label,
@@ -1099,20 +1389,7 @@ class HealthCheckParser:
 
         # 입원/퇴원일은 범위일 수 있으므로 단일 날짜로 잘라내지 않는다.
         if label["field"] == "hospitalization_discharge_date":
-            right = self.values_on_right(block, blocks)
-            below = self.values_below(label, blocks, labels)
-            candidate = " ".join([block["text"]] + [b["text"] for b in right] + [b["text"] for b in below[:5]])
-            tokens = re.findall(
-                r"20\d{2}\s*(?:년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|[./-]\s*\d{1,2}\s*[./-]\s*\d{1,2})",
-                candidate,
-            )
-            dates = []
-            for token in tokens:
-                normalized = self.normalize_date(token)
-                if normalized and normalized not in dates:
-                    dates.append(normalized)
-            if dates:
-                return " ~ ".join(dates[:2])
+            return self._hospitalization_dates(label, blocks, labels)
 
         # -----------------------------------------------------
         # 1. 같은 OCR 블록
@@ -1168,7 +1445,7 @@ class HealthCheckParser:
         # 3. 아래쪽 날짜 조각
         # -----------------------------------------------------
 
-        below = (
+        below = self._before_footer(
             self.values_below(
                 label,
                 blocks,
@@ -1360,6 +1637,20 @@ class HealthCheckParser:
         원본 OCR 데이터는 수정하지 않는다. 임의의 진단명/날짜는 만들지 않는다.
         """
         blocks = [dict(b) for b in original_blocks]
+
+        # '진단 연월일'이 '진단 연일'로 OCR 된 사례: 날짜가 같은
+        # 블록에 명시돼 있을 때만 라벨을 복원 (진단일을 창작하지 않음).
+        for b in blocks:
+            text = b["text"]
+            if (
+                re.match(r"^\s*진\s*단\s*연\s*일\b", text)
+                and self.normalize_date(text) is not None
+            ):
+                b["text"] = re.sub(
+                    r"^\s*진\s*단\s*연\s*일\b",
+                    "진단 연월일", text, count=1,
+                )
+
         all_fields = [(self.detect_label(b["text"])[0], b) for b in blocks]
 
         def first_y(field):
@@ -1421,8 +1712,17 @@ class HealthCheckParser:
         if not any(self.detect_label(b["text"])[0] == "notes" for b in blocks):
             for b in blocks:
                 if (
-                    self.normalize(b["text"]) == "그림사항"
+                    self.normalize(b["text"]) in {"그림사항", "그림사"}
                     and b["center_y"] > diag_y + 30
+                    # 짧은 '그림 사'는 문맥(진단일 뒤의 긴 의학 소견)을 확인.
+                    and (
+                        self.normalize(b["text"]) == "그림사항"
+                        or any(
+                            diag_y + 12 < x["center_y"] < b["center_y"]
+                            and ("검사" in x["text"] or "의심" in x["text"])
+                            for x in blocks
+                        )
+                    )
                 ):
                     b["text"] = "그 밖의 사항"
                     break
@@ -1461,6 +1761,255 @@ class HealthCheckParser:
         return blocks
 
     # =========================================================
+    # OCR 한 문단에 여러 '라벨: 값'이 합쳐진 경우 복원
+    # =========================================================
+
+    @staticmethod
+    def _footer_pattern():
+        # 법률 고지는 필드값이 아니다. 실제 OCR에서 한 글자씩 공백이
+        # 삽입될 수 있으므로 이를 허용한다.
+        return re.compile(
+            r"[「『]?\s*수\s*의\s*사\s*법\s*[」』]?\s*제\s*\d+\s*조"
+        )
+
+    @staticmethod
+    def _strong_label_markers(text):
+        """명시적인 '필드명 :'만 인식한다 (일반 문장 속 낱말은 제외)."""
+        patterns = {
+            "species": [r"종\s*류", r"동\s*물\s*종"],
+            "breed": [r"품\s*종", r"견\s*종", r"묘\s*종"],
+            "animal_name": [r"동\s*물\s*명", r"동\s*물\s*이\s*름"],
+            "registration_number": [r"동\s*물\s*[등동]\s*록\s*번\s*호", r"등\s*록\s*번\s*호"],
+            "gender": [r"성\s*별"],
+            "age": [r"연\s*령", r"나\s*이"],
+            "coat_color": [r"모\s*색", r"털\s*색"],
+            "features": [r"특\s*징"],
+            "disease_name": [r"병\s*명", r"진\s*단\s*명"],
+            "onset_date": [r"발\s*병\s*(?:\(\s*발\s*견\s*\))?\s*(?:연\s*월\s*일|일)"],
+            "diagnosis_date": [r"진\s*단\s*(?:연\s*월\s*일|일)"],
+            "symptoms": [r"주\s*요\s*증\s*상", r"증\s*상"],
+            "treatment": [r"치\s*료\s*(?:내\s*용|명\s*칭)?", r"처\s*치\s*내\s*용"],
+            "hospitalization_discharge_date": [
+                r"입\s*원\s*[·ㆍ.\-/]?\s*퇴\s*원\s*일",
+                r"입\s*퇴\s*원\s*일",
+                r"입\s*원\s*및\s*퇴\s*원\s*일",
+            ],
+            "prognosis": [r"예\s*후\s*(?:소\s*견)?"],
+            "notes": [r"비\s*고", r"그\s*밖\s*의\s*사\s*항", r"기\s*타\s*사\s*항"],
+            "document_date": [r"작\s*성\s*일", r"발\s*급\s*일"],
+        }
+        matches = []
+        for field, labels in patterns.items():
+            for pattern in labels:
+                expression = r"(?<![가-힣A-Za-z0-9])(?:" + pattern + r")\s*[:：]"
+                for m in re.finditer(expression, text, flags=re.IGNORECASE):
+                    matches.append((m.start(), m.end(), field))
+        # 동일 위치에 겹치는 라벨이 있으면 더 긴 것만 남긴다.
+        matches.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        chosen = []
+        last_end = -1
+        for start, end, field in matches:
+            if start >= last_end:
+                chosen.append((start, end, field))
+                last_end = end
+        return chosen
+
+    def _inline_sections(self, text):
+        """한 OCR paragraph 내 연속된 명시적 라벨을 분리한다.
+
+        OCR confidence를 인위적으로 높이거나 없는 내용을 생성하지 않는다.
+        """
+        legal = self._footer_pattern().search(text)
+        content = text[:legal.start()] if legal else text
+        markers = self._strong_label_markers(content)
+        values = {}
+        for index, (_start, end, field) in enumerate(markers):
+            finish = markers[index + 1][0] if index + 1 < len(markers) else len(content)
+            value = self.clean_value(content[end:finish].strip(" /|,;"))
+            if not value:
+                continue
+            if field in DATE_FIELDS:
+                if field == "hospitalization_discharge_date":
+                    # '해당 없음'을 임의 날짜로 만들어 넣지 않는다.
+                    dates = []
+                    for match in re.finditer(
+                        r"20\d{2}\s*(?:년\s*\d{1,2}\s*월\s*\d{1,2}\s*일|[./-]\s*\d{1,2}\s*[./-]\s*\d{1,2})",
+                        value,
+                    ):
+                        d = self.normalize_date(match.group())
+                        if d and d not in dates:
+                            dates.append(d)
+                    value = " ~ ".join(dates[:2]) if dates else None
+                else:
+                    value = self.normalize_date(value)
+            if field == "registration_number":
+                value = self.extract_registration_number(value)
+            if value:
+                values.setdefault(field, value)
+        return values
+
+    @staticmethod
+    def _animal_label_markers(text):
+        """콜론 없이도 인식하는 동물 정보 라벨 (독립된 단어일 때만)."""
+        patterns = (
+            ("species", r"종\s*류|동\s*물\s*종"),
+            ("breed", r"품\s*종|견\s*종|묘\s*종"),
+            ("animal_name", r"동\s*물\s*명"),
+            ("registration_number", r"동\s*물\s*[등동]\s*록\s*번\s*호|등\s*록\s*번\s*호"),
+            ("gender", r"성\s*별"),
+            ("age", r"연\s*령|나\s*이"),
+            ("coat_color", r"모\s*색|털\s*색"),
+            ("features", r"특\s*징"),
+        )
+        found = []
+        for field, pattern in patterns:
+            for m in re.finditer(
+                r"(?<![^\s/|,;])(?:" + pattern + r")(?=\s|[:：]|$)\s*[:：]?",
+                text,
+            ):
+                # '동물명 ( 동물등록번호 )'의 괄호 안 설명은 라벨이 아니다.
+                if not text[:m.start()].rstrip().endswith("("):
+                    found.append((m.start(), m.end(), field))
+        found.sort(key=lambda item: (item[0], -item[1]))
+        markers = []
+        for marker in found:
+            if not markers or marker[0] >= markers[-1][1]:
+                markers.append(marker)
+                # 특징은 자유 서술이므로 그 뒤의 단어는 라벨로 보지 않는다.
+                if marker[2] == "features":
+                    break
+        return markers
+
+    def _animal_sections(self, text):
+        """'종류 개 품종 말티즈 성별 수컷'처럼 콜론 없이 합쳐진 문단을 분리한다."""
+        markers = self._animal_label_markers(text)
+        values = {}
+        for index, (_start, end, field) in enumerate(markers):
+            finish = markers[index + 1][0] if index + 1 < len(markers) else len(text)
+            value = self.clean_value(text[end:finish].strip(" /|,;"))
+            if not value:
+                # 라벨만 나열된 표 머리글은 값의 주인을 알 수 없다.
+                return {}
+            if field == "registration_number":
+                value = self.extract_registration_number(value)
+            if value:
+                values.setdefault(field, value)
+        return values
+
+    def _trim_merged_value(self, field, value):
+        """단일 값 뒤에 붙은 다른 항목의 라벨부터 잘라낸다."""
+        markers = [m for m in self._strong_label_markers(value) if m[2] != field]
+        if field != "features":
+            markers += [m for m in self._animal_label_markers(value) if m[2] != field]
+        if not markers:
+            return value
+        return self.clean_value(value[:min(m[0] for m in markers)].strip(" /|,;")) or None
+
+    @staticmethod
+    def _strip_revision_dates(text):
+        """서식 개정일/시행일(예: <개정 2022. 7. 5.>)은 작성일이 아니므로 제거한다."""
+        return re.sub(
+            r"(?:개\s*정|시\s*행|신\s*설)\s*[:：]?\s*20\d{2}\s*[년./\-]\s*"
+            r"\d{1,2}\s*[월./\-]\s*\d{1,2}\s*[일.]?",
+            " ",
+            text,
+        )
+
+    def _body_bottom_y(self, blocks):
+        """본문 진단 항목 라벨 중 가장 아래쪽의 y 좌표 (없으면 문서 중간)."""
+        body_fields = {
+            "disease_name", "onset_date", "diagnosis_date",
+            "symptoms", "treatment", "prognosis",
+        }
+        first_y = {}
+        for block in sorted(blocks, key=lambda b: b["center_y"]):
+            fields = {self.detect_label(block["text"])[0]}
+            fields.update(m[2] for m in self._strong_label_markers(block["text"]))
+            for field in fields & body_fields:
+                # 같은 라벨이 다시 나오면 첫 번째 위치만 사용한다.
+                first_y.setdefault(field, block["center_y"])
+        if first_y:
+            return max(first_y.values())
+        ys = [block["center_y"] for block in blocks]
+        return (min(ys) + max(ys)) / 2 if ys else 0
+
+    def _footer_document_date(self, original_blocks):
+        """Read a printed issue date *after* the veterinary legal attestation.
+
+        Google Vision can split one date row into multiple paragraphs, e.g.:
+        ["2026 년", "11", "월", "12", "일"].  A date in a distinct
+        footer row may equal the diagnosis date; that is not an error.
+
+        Never borrow a date from the diagnosis table to fabricate an issue date.
+        """
+        ordered = sorted(
+            original_blocks, key=lambda b: (b["center_y"], b["center_x"])
+        )
+
+        body_bottom_y = self._body_bottom_y(ordered)
+
+        for i, block in enumerate(ordered):
+            # 문서 상단의 서식 근거 문구는 하단 증명 문구가 아니다.
+            if block["center_y"] < body_bottom_y:
+                continue
+            text = block["text"]
+            marker = self._footer_pattern().search(text)
+            if marker is None:
+                continue
+
+            # A single Vision paragraph can contain attestation + issue date.
+            inline_date = self.normalize_date(
+                self._strip_revision_dates(text[marker.end():])
+            )
+            if inline_date:
+                return inline_date
+
+            # Restrict footer candidates to the first short area beneath the
+            # attestation and above further hospital/doctor information.
+            footer_y = block["center_y"]
+            following = [
+                b for b in ordered[i + 1:]
+                if 5 <= b["center_y"] - footer_y <= 95
+            ]
+            if not following:
+                continue
+
+            # Group paragraphs of the same *printed line* first. This avoids
+            # combining a date's year with unrelated digits on later lines.
+            rows = []
+            for candidate in following:
+                if any(abs(row[0]["center_y"] - candidate["center_y"]) <= 18 for row in rows):
+                    closest = min(rows, key=lambda row: abs(row[0]["center_y"] - candidate["center_y"]))
+                    closest.append(candidate)
+                else:
+                    rows.append([candidate])
+
+            for row in sorted(rows, key=lambda items: min(b["center_y"] for b in items)):
+                row_text = " ".join(
+                    b["text"] for b in sorted(row, key=lambda b: b["center_x"])
+                )
+                row_text = self._strip_revision_dates(row_text)
+                # Only accept an explicit year + month + day recognized together
+                # on this footer line (possibly across many OCR paragraphs).
+                if not re.search(r"(?<!\d)20\d{2}(?!\d)", row_text):
+                    continue
+                issue_date = self.normalize_date(row_text)
+                if issue_date:
+                    return issue_date
+
+        return None
+
+    def _registration_from_original(self, original_blocks):
+        """OCR이 실제 읽은 15자리 번호만 복구 (없는 번호는 추측하지 않음)."""
+        for block in original_blocks:
+            text = block["text"]
+            if re.search(r"동\s*물\s*[등동]\s*록\s*번\s*호|등\s*록\s*번\s*호", text):
+                m = re.search(r"(?<!\d)(?:\d[ -]?){14}\d(?!\d)", text)
+                if m:
+                    return re.sub(r"\D", "", m.group())
+        return None
+
+    # =========================================================
     # 전체 Parsing
     # =========================================================
 
@@ -1469,7 +2018,7 @@ class HealthCheckParser:
         ocr_result
     ):
 
-        original_blocks = (
+        original_blocks = self._normalize_scale(
             ocr_result[
                 "blocks"
             ]
@@ -1559,6 +2108,72 @@ class HealthCheckParser:
                 )
             )
 
+        # Google Vision이 여러 표 필드를 한 문단에 합치면 기존 파서는
+        # 예: '치료 내용: ... / 비고: ... 수의사법...' 전체를 치료로 저장한다.
+        # 명시적 '라벨:' 경계가 있는 문단만 교정한다.
+        for block in original_blocks:
+            text = block["text"]
+            extracted = self._inline_sections(text)
+            markers = self._strong_label_markers(text)
+            footer_inside = self._footer_pattern().search(text) is not None
+            multiple_labels = len(extracted) >= 2
+            # 문단의 마지막 항목만 다음 줄로 이어질 수 있다.
+            last_field = markers[-1][2] if markers and not footer_inside else None
+
+            for field, value in extracted.items():
+                current = result.get(field)
+                full_value = value
+                if field == last_field and field in MULTILINE_FIELDS:
+                    right = [
+                        b["text"] for b in self.values_on_right(block, original_blocks)
+                        if not self._footer_pattern().search(b["text"])
+                    ]
+                    below = self._continuation_lines(block, original_blocks)
+                    full_value = " ".join([value, *right, *below])
+
+                if current is None:
+                    result[field] = self.clean_value(full_value)
+                elif (
+                    # '치료 내용 : ...'이 하나의 라벨인 경우에도 기존
+                    # 한 단어 alias가 '내용 :'을 값으로 잘못 포함할 수 있다.
+                    (
+                        field in {"treatment", "notes"}
+                        or (field in MULTILINE_FIELDS and (multiple_labels or footer_inside))
+                    )
+                    # 이 문단에서 나온 오염된 값만 명시적 경계로 교체한다.
+                    # 다른 문단에서 먼저 찾은 값은 덮어쓰지 않는다.
+                    and self.normalize(value) in self.normalize(current)
+                ):
+                    result[field] = self.clean_value(full_value)
+
+        # 한 문단에 합쳐진 동물 정보: 값 뒤에 붙은 다른 항목을 잘라내고,
+        # 잘려 나온 항목은 비어 있을 때만 채운다.
+        for block in original_blocks:
+            text = block["text"]
+            markers = self._animal_label_markers(text)
+            if not markers:
+                continue
+            starts_with_label = not text[:markers[0][0]].strip()
+            is_field_value = any(
+                result.get(field) == self.clean_value(text) for field in ANIMAL_FIELDS
+            )
+            if (starts_with_label and len(markers) >= 2) or is_field_value:
+                for field, value in self._animal_sections(text).items():
+                    if result.get(field) is None:
+                        result[field] = self._trim_merged_value(field, value)
+        if result.get("animal_name"):
+            # '동물명 ( 동물등록번호 ) 초코'의 괄호 안 설명 제거
+            result["animal_name"] = re.sub(
+                r"^\(\s*동\s*물\s*[등동]\s*록\s*번\s*호\s*\)\s*", "", result["animal_name"]
+            ) or None
+        for field in ANIMAL_FIELDS:
+            if result.get(field):
+                result[field] = self._trim_merged_value(field, result[field])
+
+        # 등록번호가 동물명 대신 '동물등록번호: 15자리'로 붙은 문단에 있을 수 있다.
+        if result.get("registration_number") is None:
+            result["registration_number"] = self._registration_from_original(original_blocks)
+
         # -----------------------------------------------------
         # 작성일 라벨이 없는 문서
         # -----------------------------------------------------
@@ -1575,8 +2190,12 @@ class HealthCheckParser:
             }
 
             result["document_date"] = (
-                self.find_document_date(
-                    original_blocks,
+                self._footer_document_date(original_blocks)
+                or self.find_document_date(
+                    [
+                        {**b, "text": self._strip_revision_dates(b["text"])}
+                        for b in original_blocks
+                    ],
                     excluded_dates=excluded_dates
                 )
             )

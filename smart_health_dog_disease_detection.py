@@ -76,8 +76,19 @@ CAT_KFOLD_MODELS_NAMES = {
 # 모델 로드
 # ============================================================================
 
+def _load_model(path: str) -> Learner:
+    """GPU가 있으면 GPU에, 없으면 CPU에 모델을 올린다."""
+    # load_learner는 기본적으로 CPU(fp32)로 로드하므로 이후 GPU로 옮긴다.
+    learn = load_learner(path)
+    if torch.cuda.is_available():
+        device = torch.device("cuda", torch.cuda.current_device())
+        learn.dls.to(device)
+        learn.model.to(device)
+    return learn
+
+
 DOG_MODELS: dict[str, Learner] = {
-    name: load_learner(path)
+    name: _load_model(path)
     for path, name in DOG_MODELS_NAMES.items()
 }
 DOG_MODELS_HASHES: dict[str, str | None] = {
@@ -86,7 +97,7 @@ DOG_MODELS_HASHES: dict[str, str | None] = {
 }
 
 CAT_SINGLE_MODELS: dict[str, Learner] = {
-    name: load_learner(path)
+    name: _load_model(path)
     for path, name in CAT_SINGLE_MODELS_NAMES.items()
 }
 CAT_SINGLE_MODELS_HASHES: dict[str, str | None] = {
@@ -96,7 +107,7 @@ CAT_SINGLE_MODELS_HASHES: dict[str, str | None] = {
 
 # KFold 모델: {disease_name: [Learner, ...]}
 CAT_KFOLD_MODELS: dict[str, list[Learner]] = {
-    name: [load_learner(path) for path in paths]
+    name: [_load_model(path) for path in paths]
     for name, paths in CAT_KFOLD_MODELS_NAMES.items()
 }
 # KFold 해시: fold별 첫 번째 모델 해시를 대표값으로 사용

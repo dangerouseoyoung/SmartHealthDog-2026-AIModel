@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 from PIL import Image
 from google.api_core import exceptions as errors
-from ocr.google_vision_ocr import extract_text, validate_image
+from ocr.google_vision_ocr import extract_document, extract_text, validate_image
 
 
 def png_bytes():
@@ -57,6 +57,16 @@ class OCRTests(unittest.TestCase):
         self.assertEqual(extract_text(png_bytes(), client=client),
                          {"success": True, "rawText": "고양이", "error": None})
         self.assertEqual(client.document_text_detection.call_args.kwargs["timeout"], 60)
+
+    def test_decompression_bomb_is_too_large_and_not_billed(self):
+        buffer = io.BytesIO()
+        Image.new("1", (20000, 10000)).save(buffer, "PNG")  # 2억 픽셀, 수십 KB
+        for extract in (extract_text, extract_document):
+            client = Mock()
+            result = extract(buffer.getvalue(), client=client)
+            self.assertFalse(result["success"])
+            self.assertEqual(result["error"], "IMAGE_TOO_LARGE")
+            client.document_text_detection.assert_not_called()
 
     def test_no_text(self):
         client = Mock()

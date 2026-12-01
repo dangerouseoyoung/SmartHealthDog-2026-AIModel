@@ -65,6 +65,10 @@ def validate_image(image_bytes: bytes) -> str | None:
         if image_bytes.startswith(b"%PDF-"):
             return "UNSUPPORTED_FORMAT"
         return "INVALID_IMAGE"
+    except Image.DecompressionBombError:
+        # 파일은 작아도 픽셀 수가 과도한 이미지. 재시도해도 실패하므로
+        # 백엔드 재시도 대상인 OCR_SERVICE_ERROR 로 보내지 않는다.
+        return "IMAGE_TOO_LARGE"
     except (OSError, ValueError, SyntaxError):
         return "INVALID_IMAGE"
     return None

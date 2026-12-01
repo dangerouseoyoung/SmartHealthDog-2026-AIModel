@@ -14,10 +14,7 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent
 RESPIRATION_ROOT = PROJECT_ROOT / "respiration"
 
-SEGMENTATION_MODULE = "src.vision.video_segmentation_runner"
-OPTICAL_FLOW_MODULE = "src.vision.optical_flow_runner"
-SIGNAL_MODULE = "src.signal.signal_processor"
-ANALYZER_MODULE = "src.signal.respiratory_analyzer"
+ANALYSIS_MODULE = "src.fast_respiration"
 
 
 class RespiratoryPipelineError(Exception):
@@ -145,133 +142,23 @@ def run_respiratory_pipeline(
     log_dir = work_dir / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    segmentation_dir = work_dir / "segmentation"
-    optical_flow_dir = work_dir / "optical_flow"
-    signal_dir = work_dir / "signal_processing"
     analysis_dir = work_dir / "respiratory_analysis"
-
-    for directory in (
-        segmentation_dir,
-        optical_flow_dir,
-        signal_dir,
-        analysis_dir,
-    ):
-        directory.mkdir(parents=True, exist_ok=True)
+    analysis_dir.mkdir(parents=True, exist_ok=True)
 
     python = sys.executable
 
-    # FPS 확인
-    import cv2
-
-    cap = cv2.VideoCapture(str(video_path))
-
-    if not cap.isOpened():
-        raise RespiratoryPipelineError(
-            "Cannot open input video"
-        )
-
-    fps = float(cap.get(cv2.CAP_PROP_FPS))
-    cap.release()
-
-    if fps <= 0:
-        raise RespiratoryPipelineError(
-            f"Invalid video FPS: {fps}"
-        )
-
     # ----------------------------------------------
-    # 1. YOLO Segmentation
-    # ----------------------------------------------
-
-    segmentation_command = [
-        python,
-        "-m",
-        SEGMENTATION_MODULE,
-        "--video", str(video_path),
-        "--model", str(model_path),
-        "--device", str(device),
-        "--output", str(segmentation_dir),
-    ]
-
-    _run_command(
-        "segmentation",
-        segmentation_command,
-        log_dir,
-        stage_timeout,
-    )
-
-    # ----------------------------------------------
-    # 2. Optical Flow
-    # ----------------------------------------------
-
-    optical_flow_command = [
-        python,
-        "-m",
-        OPTICAL_FLOW_MODULE,
-        "--video", str(video_path),
-        "--segmentation-dir", str(segmentation_dir),
-        "--output-dir", str(optical_flow_dir),
-        "--device", "cpu",
-    ]
-
-    _run_command(
-        "optical_flow",
-        optical_flow_command,
-        log_dir,
-        stage_timeout,
-    )
-
-    tracking_path = optical_flow_dir / "roi_tracking.csv"
-    motion_path = optical_flow_dir / "roi_motion_signals.csv"
-
-    if not tracking_path.is_file():
-        raise RespiratoryPipelineError(
-            "roi_tracking.csv was not generated"
-        )
-
-    if not motion_path.is_file():
-        raise RespiratoryPipelineError(
-            "roi_motion_signals.csv was not generated"
-        )
-
-    # ----------------------------------------------
-    # 3. Signal Processing
-    # ----------------------------------------------
-
-    signal_command = [
-        python,
-        "-m",
-        SIGNAL_MODULE,
-        "--input", str(motion_path),
-        "--output-dir", str(signal_dir),
-        "--fps", str(fps),
-    ]
-
-    _run_command(
-        "signal_processing",
-        signal_command,
-        log_dir,
-        stage_timeout,
-    )
-
-    processed_signal_path = signal_dir / "processed_signals.csv"
-
-    if not processed_signal_path.is_file():
-        raise RespiratoryPipelineError(
-            "processed_signals.csv was not generated"
-        )
-
-    # ----------------------------------------------
-    # 4. Respiratory Analysis
+    # 1. Respiratory Analysis
     # ----------------------------------------------
 
     analysis_command = [
         python,
         "-m",
-        ANALYZER_MODULE,
-        "--input", str(processed_signal_path),
-        "--tracking", str(tracking_path),
+        ANALYSIS_MODULE,
+        "--video", str(video_path),
+        "--model", str(model_path),
+        "--device", str(device),
         "--output-dir", str(analysis_dir),
-        "--fps", str(fps),
     ]
 
     _run_command(
@@ -282,7 +169,7 @@ def run_respiratory_pipeline(
     )
 
     # ----------------------------------------------
-    # 5. Final Result
+    # 2. Final Result
     # ----------------------------------------------
 
     result_path = analysis_dir / "measurement_result.json"
